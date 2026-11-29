@@ -7,7 +7,7 @@ on:
 
 jobs:
   test:
-    runs-on: superci
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: ruby/setup-ruby@v1
@@ -22,7 +22,7 @@ jobs:
   # this one, whose runs aren't titled as deploys, and stops at "no earlier
   # successful deploy" without reaching Shortcut.
   action:
-    runs-on: superci
+    runs-on: ubuntu-latest
     permissions:
       actions: read
       contents: read
