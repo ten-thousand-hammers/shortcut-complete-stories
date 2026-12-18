@@ -48,9 +48,10 @@ fi
 # with the release name, "Release <tag>", count too. Callers run this action
 # with continue-on-error, so a run whose Shortcut update failed still succeeds,
 # and the API reports the failed step as a success too. So the job logs tell:
-# a run that logged "started" but not "finished" is passed over, and the next
-# deploy retries its stories. A run without the lines (from before the action
-# logged them, or whose logs have expired) counts.
+# only a run that logged "finished" counts. A run that logged "started" but not
+# "finished" is passed over, and so is one without either line (the step was
+# skipped by an `if:`, the run predates the action, or its logs have expired),
+# so the stories of every release since the last finished update are retried.
 #
 # A GitHub error while reading a run fails the step (without "finished"), so
 # a run isn't mistaken for complete and the next deploy tries again.
@@ -66,21 +67,27 @@ gh_log() {
   cat "$errors" >&2
   return 1
 }
-# 0 when the run completed its stories, 1 when it didn't, 2 on a GitHub error.
+# 0 when the run completed its stories, 1 when the action started but didn't
+# finish, 3 when no log shows the action (skipped, older, or expired), 2 on a
+# GitHub error.
 completed_stories() {
-  local jobs job log
+  local jobs job log finished=""
   jobs="$(gh api --paginate "repos/$repo/actions/runs/$1/jobs?per_page=100" --jq '.jobs[].id')" || return 2
   for job in $jobs; do
     # Newer gh refuses to print the runner's colour codes without the flag.
     log="$(gh_log --allow-escape-sequences "repos/$repo/actions/jobs/$job/logs")" || return 2
-    if grep -qF "$marker started" <<<"$log" && ! grep -qF "$marker finished" <<<"$log"; then
+    if grep -qF "$marker finished" <<<"$log"; then
+      finished=1
+    elif grep -qF "$marker started" <<<"$log"; then
       return 1
     fi
   done
+  [ -n "$finished" ] || return 3
 }
 # A missing workflow is most likely a mistyped or renamed input, so it fails
 # the step rather than quietly completing nothing.
-if ! runs="$(gh run list --repo "$repo" --workflow "$workflow_file" --status success --limit 30 \
+limit=30
+if ! runs="$(gh run list --repo "$repo" --workflow "$workflow_file" --status success --limit "$limit" \
   --json databaseId,displayTitle --jq '.[] | [.databaseId, .displayTitle] | @tsv' 2>"$errors")"; then
   cat "$errors" >&2
   if grep -q "HTTP 404" "$errors"; then
@@ -90,7 +97,13 @@ if ! runs="$(gh run list --repo "$repo" --workflow "$workflow_file" --status suc
 fi
 base=""
 retried=""
+# When no run in reach finished, the base falls back to the newest run without
+# the lines that is older than every run where the action started, or else to
+# the oldest run. Each keeps the releases passed over before it.
+fallback=""
+fallback_retried=""
 oldest=""
+oldest_retried=""
 while IFS=$'\t' read -r run_id title; do
   release="$(sed -nE 's/^(Deploy: |Release )//p' <<<"$title")"
   if [ -z "$release" ] || [ "$release" = "$tag" ]; then
@@ -99,17 +112,34 @@ while IFS=$'\t' read -r run_id title; do
   completed_stories "$run_id" && result=0 || result=$?
   case "$result" in
     0) base="$release"; break ;;
-    1) retried="$retried $release"; oldest="$release" ;;
+    1) fallback="" ;;
+    3)
+      # An older run of a release whose update later failed can't be the base.
+      if [ -z "$fallback" ] && [[ "$retried " != *" $release "* ]]; then
+        fallback="$release"
+        fallback_retried="$retried"
+      fi ;;
     *) echo "::error::Could not read the deploy run for $release."; exit 1 ;;
   esac
+  oldest="$release"
+  oldest_retried="$retried"
+  # A redeployed release is listed once.
+  [[ "$retried " == *" $release "* ]] || retried="$retried $release"
 done <<<"$runs"
-# Every earlier deploy in reach failed to complete its stories. Starting from
-# the oldest still completes the ones after it, and this run then becomes the
-# base, so say which release's stories need completing by hand.
+# No earlier deploy in reach shows a finished update: the first use of the
+# action, or every update since failed, was skipped, or has expired logs.
+# Starting from the deploy before the first failed update covers the first use
+# without completing old releases; if every deploy in reach failed, the oldest
+# is the best start. Either way, say which release's stories to check by hand.
 if [ -z "$base" ] && [ -n "$oldest" ]; then
-  base="$oldest"
-  retried="${retried% "$oldest"}"
-  echo "::warning::No deploy among the last 30 completed its stories, so those of $oldest and earlier must be completed by hand."
+  if [ -n "$fallback" ]; then
+    base="$fallback"
+    retried="$fallback_retried"
+  else
+    base="$oldest"
+    retried="$oldest_retried"
+  fi
+  echo "::warning::No deploy among the last $limit shows this action finished, so this starts from $base. Complete the stories of $base and earlier by hand if they aren't done."
 fi
 if [ -z "$base" ]; then
   echo "::notice::No earlier successful deploy, so no stories to complete."

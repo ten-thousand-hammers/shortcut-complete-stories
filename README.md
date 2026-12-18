@@ -14,24 +14,33 @@ Used with the changelog actions suite:
 - **The release** is every commit since the last successful deploy, not since
   the previous tag, so a failed deploy's stories complete with the next deploy
   that works. The last deploy is the newest successful run of `workflow` titled
-  `Deploy: <tag>` or `Release <tag>`, for a tag other than `release-tag`.
-- **A failed Shortcut update is retried** by the next deploy. With
+  `Deploy: <tag>` or `Release <tag>`, for a tag other than `release-tag`, in
+  which this action finished.
+- **A failed or skipped Shortcut update is retried** by the next deploy. With
   `continue-on-error`, the run still succeeds and the API reports the failed
   step as a success too, so the action logs `shortcut-complete-stories: started`
-  and, when it succeeds, `shortcut-complete-stories: finished`. A run whose job
-  log has the first line but not the second is passed over. A run without
-  either line (from before v1.0.1, or whose logs have expired) counts. A dry run
-  or a release with no stories succeeds, so it counts too. A GitHub error while
-  reading the runs fails the step, so the next deploy tries again. So does a
-  `workflow` the repository doesn't have, so a typo doesn't quietly stop stories
-  completing. If none of
-  the last 30 deploys completed its stories, it starts from the oldest and
-  warns that the stories of that release and earlier need completing by hand.
+  and, when it succeeds, `shortcut-complete-stories: finished`. Only a run whose
+  job log has the second line counts. A run with the first line but not the
+  second is passed over, and so is a run with neither: one where an `if:`
+  skipped the step (a manual redeploy, say), one from before the action was
+  added, and one whose logs have expired or were deleted. A dry run or a
+  release with no stories succeeds, so it counts. A GitHub error while reading
+  the runs fails the step, so the next deploy tries again. So does a `workflow`
+  the repository doesn't have, so a typo doesn't quietly stop stories
+  completing.
+- **When none of the last 30 deploys shows the action finished** (its first
+  use, or logs that have expired), it starts from the newest deploy older than
+  every one where the action started, so the first use completes only the
+  release being deployed. If the action started in every one of them, it starts
+  from the oldest. Either way it warns that the stories of that release and
+  earlier need checking by hand.
 - **The stories** are read as `sc-NNNN` from the branch name and title of each
   pull request merged into `base-branch` in that range. The description doesn't
   count: it often mentions related or stacked stories that must stay open.
 - **A redeploy of an older release** completes nothing, because the compare
-  from the last deploy to an older tag has no commits.
+  from the last deploy to an older tag has no commits. So a rollback doesn't
+  complete the stories of the releases it rolled back, and moving a story that
+  is already done is skipped, so a redeploy of the same release is harmless.
 - **A Shortcut error** skips only that story. The others are still moved, and
   the step fails at the end so the warning shows on the run and the next deploy
   retries. Stories that are
