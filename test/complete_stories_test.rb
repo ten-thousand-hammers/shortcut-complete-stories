@@ -21,14 +21,20 @@ class CompleteStoriesTest < Minitest::Test
         echo 'unknown flag: --allow-escape-sequences' >&2; exit 1
       fi
       case "$*" in
-        "run list"*) printf '%s\t%s\n' 3 "Deploy: 2026.10.26+1" 2 "Release 2026.10.25+3" 1 "Deploy: 2026.10.24+1" ;;
+        "run list"*) printf "${RUNS:-3\tDeploy: 2026.10.26+1\n2\tRelease 2026.10.25+3\n1\tDeploy: 2026.10.24+1\n}" ;;
         *runs/*/jobs*) run="${args##*runs/}"; echo "${run%%/*}" ;;
         *jobs/*/logs*)
           job="${args##*jobs/}"; job="${job%%/*}"
+          case " ${EXPIRED_JOBS:-} " in *" $job "*) echo "HTTP 410: Gone" >&2; exit 1 ;; esac
           case " ${UNFINISHED_JOBS:-} " in
             *" $job "*) printf '2026-10-26T10:00:00Z shortcut-complete-stories: started\n' ;;
-            *) printf '2026-10-26T10:00:00Z shortcut-complete-stories: started\n2026-10-26T10:00:01Z shortcut-complete-stories: finished\n' ;;
+            *)
+              case " ${SKIPPED_JOBS:-} " in
+                *" $job "*) printf '2026-10-26T10:00:00Z ./deploy.sh\n' ;;
+                *) printf '2026-10-26T10:00:00Z shortcut-complete-stories: started\n2026-10-26T10:00:01Z shortcut-complete-stories: finished\n' ;;
+              esac ;;
           esac ;;
+        *"compare/${BEHIND:-none}?"*) ;;
         *compare/*) printf 'aaa\nbbb\n' ;;
         *commits/aaa/pulls*) printf '10\tnathanpalmer/sc-11/first\tfeat: first\n' ;;
         *commits/bbb/pulls*) printf '11\tfix/other\tfix: other [sc-12]\n' ;;
@@ -88,7 +94,45 @@ class CompleteStoriesTest < Minitest::Test
     assert_includes summary, "Retrying the stories of deploys that didn't complete them: 2026.10.26+1 2026.10.25+3"
   end
 
-  def test_a_deploy_without_the_log_lines_counts_as_completed
+  def test_passes_over_deploys_where_the_action_was_skipped
+    # Release A's update failed, a manual redeploy of A skipped the step, and now B deploys.
+    output, status = run_script(
+      "RUNS" => "4\tDeploy: A\n3\tDeploy: A\n2\tDeploy: Z\n", "SKIPPED_JOBS" => "4", "UNFINISHED_JOBS" => "3"
+    )
+
+    assert status.success?, output
+    assert_includes gh_call("compare/"), "compare/Z...2026.10.27+1"
+    assert_includes summary, "didn't complete them: A\n"
+    refute_includes output, "::warning::"
+  end
+
+  def test_passes_over_deploys_whose_logs_have_expired
+    output, status = run_script("EXPIRED_JOBS" => "3", "SKIPPED_JOBS" => "2")
+
+    assert status.success?, output
+    assert_includes gh_call("compare/"), "compare/2026.10.24+1...2026.10.27+1"
+    assert_includes summary, "didn't complete them: 2026.10.26+1 2026.10.25+3\n"
+  end
+
+  def test_on_first_use_starts_from_the_newest_deploy
+    output, status = run_script("SKIPPED_JOBS" => "3 2 1")
+
+    assert status.success?, output
+    assert_includes gh_call("compare/"), "compare/2026.10.26+1...2026.10.27+1"
+    assert_includes output, "::warning::No deploy among the last 30 shows this action finished, so this starts from 2026.10.26+1"
+    refute_includes summary, "didn't complete them"
+  end
+
+  def test_without_a_finished_deploy_starts_before_the_first_that_started
+    output, status = run_script("SKIPPED_JOBS" => "3 1", "UNFINISHED_JOBS" => "2")
+
+    assert status.success?, output
+    assert_includes gh_call("compare/"), "compare/2026.10.24+1...2026.10.27+1"
+    assert_includes output, "starts from 2026.10.24+1"
+    assert_includes summary, "didn't complete them: 2026.10.26+1 2026.10.25+3\n"
+  end
+
+  def test_an_expired_deploy_without_a_finished_one_starts_from_it
     stub_command("gh", <<~'BASH')
       args="$*"; echo "gh ${args//$'\n'/ }" >> "$CALL_LOG"
       case "$*" in
@@ -102,15 +146,60 @@ class CompleteStoriesTest < Minitest::Test
 
     assert status.success?, output
     assert_includes gh_call("compare/"), "compare/2026.10.26+1...2026.10.27+1"
+    assert_includes output, "::warning::No deploy among the last 30"
   end
 
   def test_when_no_deploy_completed_its_stories_starts_from_the_oldest
     output, status = run_script("UNFINISHED_JOBS" => "3 2 1")
 
     assert status.success?, output
+    assert_includes gh_call("run list"), "--limit 30"
     assert_includes gh_call("compare/"), "compare/2026.10.24+1...2026.10.27+1"
-    assert_includes output, "those of 2026.10.24+1 and earlier must be completed by hand"
+    assert_includes output, "starts from 2026.10.24+1. Complete the stories of 2026.10.24+1 and earlier by hand"
     assert_includes summary, "didn't complete them: 2026.10.26+1 2026.10.25+3\n"
+  end
+
+  def test_a_redeploy_lists_a_release_passed_over_twice_once
+    output, status = run_script("RUNS" => "4\tDeploy: A\n3\tDeploy: A\n2\tDeploy: Z\n", "UNFINISHED_JOBS" => "4 3")
+
+    assert status.success?, output
+    assert_includes gh_call("compare/"), "compare/Z...2026.10.27+1"
+    assert_includes summary, "didn't complete them: A\n"
+  end
+
+  def test_an_older_run_of_a_release_whose_update_failed_is_not_the_start
+    # A deployed before the action was added, then a redeploy of A failed to update Shortcut.
+    output, status = run_script(
+      "RUNS" => "4\tDeploy: A\n3\tDeploy: A\n2\tDeploy: Z\n", "UNFINISHED_JOBS" => "4", "SKIPPED_JOBS" => "3 2"
+    )
+
+    assert status.success?, output
+    assert_includes gh_call("compare/"), "compare/Z...2026.10.27+1"
+  end
+
+  def test_redeploying_the_same_release_compares_from_the_deploy_before_it
+    output, status = run_script({ "RUNS" => "4\tDeploy: B\n3\tDeploy: A\n" }, "B")
+
+    assert status.success?, output
+    assert_includes gh_call("compare/"), "compare/A...B"
+    assert_equal ['PUT 11 {"workflow_state_id":9}', 'PUT 12 {"workflow_state_id":9}'], updates
+  end
+
+  def test_a_rollback_completes_nothing
+    output, status = run_script({ "RUNS" => "4\tDeploy: B\n3\tDeploy: A\n", "BEHIND" => "B...A" }, "A")
+
+    assert status.success?, output
+    assert_includes gh_call("compare/"), "compare/B...A"
+    assert_includes summary, "Pull requests deployed since B: none"
+    assert_empty updates
+  end
+
+  def test_a_rollback_past_a_failed_update_leaves_its_stories
+    # B's update failed and A, deployed before it, is redeployed: B's stories are no longer in production.
+    output, status = run_script({ "RUNS" => "5\tDeploy: B\n4\tDeploy: A\n3\tDeploy: Z\n", "UNFINISHED_JOBS" => "5" }, "A")
+
+    assert status.success?, output
+    assert_includes gh_call("compare/"), "compare/Z...A"
   end
 
   def test_a_github_error_reading_a_deploy_fails_without_finishing
